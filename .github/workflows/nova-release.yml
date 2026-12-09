@@ -1,0 +1,97 @@
+name: Dial Nova Signed Release
+
+# Publish only deliberately created version tags. Test builds use nova-apk.yml.
+on:
+  push:
+    tags: ['v[0-9]*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nova-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Validate tag and version
+        run: |
+          version=$(sed -n 's/^ *versionName = "\([0-9.]*\)"/\1/p' app/build.gradle.kts | head -n1)
+          test -n "$version"
+          test "$GITHUB_REF_NAME" = "v$version"
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v3
+      - name: Install SDK and native tools
+        run: sdkmanager "platforms;android-36" "platforms;android-37" "cmake;3.22.1" "ndk;27.0.12077973" "build-tools;36.0.0"
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Build and verify signed production APKs
+        env:
+          KEYSTORE_BASE64: ${{ secrets.NOVA_RELEASE_KEYSTORE_BASE64 }}
+          NOVA_RELEASE_STORE_PASSWORD: ${{ secrets.NOVA_RELEASE_STORE_PASSWORD }}
+          NOVA_RELEASE_KEY_ALIAS: ${{ secrets.NOVA_RELEASE_KEY_ALIAS }}
+          NOVA_RELEASE_KEY_PASSWORD: ${{ secrets.NOVA_RELEASE_KEY_PASSWORD }}
+          NOVA_UPDATE_REPO: ${{ github.repository }}
+          LASTFM_API_KEY: ${{ secrets.LASTFM_API_KEY }}
+          LASTFM_SECRET: ${{ secrets.LASTFM_SECRET }}
+        run: |
+          set -euo pipefail
+          for value in KEYSTORE_BASE64 NOVA_RELEASE_STORE_PASSWORD NOVA_RELEASE_KEY_ALIAS NOVA_RELEASE_KEY_PASSWORD; do
+            if [ -z "${!value}" ]; then
+              echo "::error::Missing release signing secret: $value"
+              exit 1
+            fi
+          done
+          umask 077
+          export NOVA_RELEASE_KEYSTORE="$RUNNER_TEMP/nova-release.jks"
+          trap 'rm -f "$NOVA_RELEASE_KEYSTORE"' EXIT
+          printf '%s' "$KEYSTORE_BASE64" | base64 -d > "$NOVA_RELEASE_KEYSTORE"
+          unset KEYSTORE_BASE64
+          chmod +x gradlew
+          ./gradlew :app:assembleProdRelease -x :app:lintVitalProdRelease --stacktrace
+          mkdir -p release-assets
+          signer="$ANDROID_HOME/build-tools/36.0.0/apksigner"
+          shopt -s nullglob
+          for abi in arm64-v8a armeabi-v7a x86_64 universal; do
+            apks=(app/build/outputs/apk/prod/release/*"$abi"*.apk)
+            if [ "${#apks[@]}" -ne 1 ]; then
+              echo "::error::Expected exactly one APK for $abi"
+              exit 1
+            fi
+            "$signer" verify --print-certs "${apks[0]}"
+            cp "${apks[0]}" "release-assets/Dial-Nova-${GITHUB_REF_NAME}-${abi}.apk"
+          done
+          (cd release-assets && sha256sum *.apk > SHA256SUMS.txt)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nova-signed-release
+          path: release-assets/
+          if-no-files-found: error
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: nova-signed-release
+          path: release-assets
+      - name: Publish release (never overwrite an existing version)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          (cd release-assets && sha256sum -c SHA256SUMS.txt)
+          gh release create "$GITHUB_REF_NAME" release-assets/* \
+            --verify-tag --title "Dial Nova ${GITHUB_REF_NAME#v}" --notes-file NOVA_CHANGELOG.md
